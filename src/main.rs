@@ -28,6 +28,7 @@ async fn main() {
         .connect("sqlite:donnees.db?mode=rwc")
         .await
         .expect("Impossible de créer ou d'ouvrir la base SQLite");
+        
 
     // 2. Création automatique de la table si elle n'existe pas encore
     sqlx::query(
@@ -49,7 +50,7 @@ async fn main() {
     //let adresse = "127.0.0.1:3000";
     let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
     let adresse = format!("0.0.0.0:{}", port);
-    let listener = tokio::net::TcpListener::bind(adresse).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(&adresse).await.unwrap();
     println!("🚀 Site avec base SQLite lancé sur : http://{}", adresse);
 
     axum::serve(listener, app).await.unwrap();
