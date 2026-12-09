@@ -4,17 +4,10 @@ use axum::{
     routing::get,
     Router,
 };
+use libsql::{Builder, Database};
 use serde::Deserialize;
-use sqlx::{sqlite::SqlitePoolOptions, FromRow, SqlitePool};
+use std::{env, sync::Arc};
 
-// Structure représentant une ligne de la base de données
-#[derive(FromRow)]
-struct Message {
-    auteur: String,
-    contenu: String,
-}
-
-// Structure pour récupérer les données envoyées par le formulaire HTML
 #[derive(Deserialize)]
 struct NouveauMessage {
     auteur: String,
@@ -23,55 +16,55 @@ struct NouveauMessage {
 
 #[tokio::main]
 async fn main() {
-    // 1. Création/connexion au fichier SQLite local "donnees.db"
-    let pool = SqlitePoolOptions::new()
-        .connect("sqlite:donnees.db?mode=rwc")
-        .await
-        .expect("Impossible de créer ou d'ouvrir la base SQLite");
-        
+    // 1. Connexion à Turso (cloud) ou fallback en local
+    let url = env::var("TURSO_DATABASE_URL").expect("TURSO_DATABASE_URL manquant");
+    let token = env::var("TURSO_AUTH_TOKEN").expect("TURSO_AUTH_TOKEN manquant");
 
-    // 2. Création automatique de la table si elle n'existe pas encore
-    sqlx::query(
+    let db = Builder::new_remote(url, token)
+        .build()
+        .await
+        .expect("Impossible de se connecter à Turso");
+
+    let conn = db.connect().unwrap();
+
+    // 2. Création de la table dans Turso si elle n'existe pas
+    conn.execute(
         "CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             auteur TEXT NOT NULL,
             contenu TEXT NOT NULL
         )",
+        (),
     )
-    .execute(&pool)
     .await
     .unwrap();
 
-    // 3. Définition des routes (GET affiche la page, POST reçoit le formulaire)
     let app = Router::new()
         .route("/", get(afficher_page).post(ajouter_message))
-        .with_state(pool);
+        .with_state(Arc::new(db));
 
-    //let adresse = "127.0.0.1:3000";
-    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
     let adresse = format!("0.0.0.0:{}", port);
     let listener = tokio::net::TcpListener::bind(&adresse).await.unwrap();
-    println!("🚀 Site avec base SQLite lancé sur : http://{}", adresse);
 
+    println!("🚀 Site connecté à Turso lancé sur : http://{}", adresse);
     axum::serve(listener, app).await.unwrap();
 }
 
-// Affiche le formulaire et la liste des messages enregistrés
-async fn afficher_page(State(pool): State<SqlitePool>) -> Html<String> {
-    // Lecture des messages depuis SQLite (du plus récent au plus ancien)
-    let messages = sqlx::query_as::<_, Message>(
-        "SELECT auteur, contenu FROM messages ORDER BY id DESC",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap_or_default();
+async fn afficher_page(State(db): State<Arc<Database>>) -> Html<String> {
+    let conn = db.connect().unwrap();
+    let mut rows = conn
+        .query("SELECT auteur, contenu FROM messages ORDER BY id DESC", ())
+        .await
+        .unwrap();
 
-    // Construction du HTML pour chaque message
     let mut liste_html = String::new();
-    for msg in messages {
+    while let Some(row) = rows.next().await.unwrap() {
+        let auteur: String = row.get(0).unwrap();
+        let contenu: String = row.get(1).unwrap();
         liste_html.push_str(&format!(
             "<div class='msg'><strong>{}</strong> : {}</div>",
-            msg.auteur, msg.contenu
+            auteur, contenu
         ));
     }
 
@@ -80,9 +73,9 @@ async fn afficher_page(State(pool): State<SqlitePool>) -> Html<String> {
         <html lang="fr">
         <head>
             <meta charset="UTF-8">
-            <title>Livre d'or Rust + SQLite</title>
+            <title>Livre d'or Rust + Turso</title>
             <style>
-                body {{ font-family: system-ui, sans-serif; max-width: 600px; margin: 40px auto; padding: 20px; line-height: 1.5; }}
+                body {{ font-family: system-ui, sans-serif; max-width: 600px; margin: 40px auto; padding: 20px; }}
                 form {{ display: flex; flex-direction: column; gap: 10px; background: #f4f4f4; padding: 15px; border-radius: 8px; }}
                 input, textarea, button {{ padding: 8px; font-size: 1rem; }}
                 button {{ background: #d34516; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; }}
@@ -90,11 +83,11 @@ async fn afficher_page(State(pool): State<SqlitePool>) -> Html<String> {
             </style>
         </head>
         <body>
-            <h1>🦀 Livre d'or (Rust + SQLite)</h1>
+            <h1>🦀 Livre d'or permanent (Rust + Turso)</h1>
             <form method="post" action="/">
                 <input type="text" name="auteur" placeholder="Votre nom" required>
                 <textarea name="contenu" placeholder="Votre message..." rows="3" required></textarea>
-                <button type="submit">Enregistrer dans SQLite</button>
+                <button type="submit">Enregistrer dans le cloud Turso</button>
             </form>
             <h2>Messages enregistrés :</h2>
             {}
@@ -104,18 +97,17 @@ async fn afficher_page(State(pool): State<SqlitePool>) -> Html<String> {
     ))
 }
 
-// Reçoit le formulaire, insère en base et recharge la page
 async fn ajouter_message(
-    State(pool): State<SqlitePool>,
+    State(db): State<Arc<Database>>,
     Form(form): Form<NouveauMessage>,
 ) -> Redirect {
-    // Requête préparée ($1, $2) : protège automatiquement contre les injections SQL
-    sqlx::query("INSERT INTO messages (auteur, contenu) VALUES ($1, $2)")
-        .bind(&form.auteur)
-        .bind(&form.contenu)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO messages (auteur, contenu) VALUES (?1, ?2)",
+        [form.auteur, form.contenu],
+    )
+    .await
+    .unwrap();
 
     Redirect::to("/")
 }
